@@ -236,6 +236,20 @@ fn compare(replaced: &Generation, new: &Generation, decision: &Decision) -> io::
         .arg(replaced.path())
         .arg(new.path())
         .output()?;
+    // a dix that fails says nothing on stdout, which would otherwise pass
+    // for nothing having moved, there and in the note
+    if !diff.status.success() {
+        let stderr = String::from_utf8_lossy(&diff.stderr);
+        // without the label dix puts on it, the line being ours to label
+        let why = stderr
+            .lines()
+            .map(|line| line.trim().trim_start_matches("error:").trim_start())
+            .find(|line| !line.is_empty());
+        warn(&format!(
+            "dix could not compare the generations: {}",
+            why.unwrap_or("it gave no reason")
+        ));
+    }
     let diff = String::from_utf8_lossy(&diff.stdout).into_owned();
     if !diff.is_empty() {
         say(diff.trim_end_matches('\n'));
