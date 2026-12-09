@@ -8,7 +8,9 @@ use {
         git,
         message::{self, For, GaveUp, PLACEHOLDER},
         scope::{self, Scope},
-        terminal::{Interrupts, can_confirm, hold_stops, refuse_because, step, stopped, warn},
+        terminal::{
+            Interrupts, can_confirm, can_elevate, hold_stops, refuse_because, step, stopped, warn,
+        },
     },
     git2::{Commit, Oid, Repository},
 };
@@ -34,9 +36,9 @@ pub(in crate::cli) fn deploy(
     answer: &Answer,
     given: Option<&str>,
 ) -> anyhow::Result<ExitCode> {
-    // the deployment stops to be confirmed, so there is no starting one
-    // with nobody to confirm it, on a terminal or ahead
-    if !can_confirm(*answer != Answer::Ask) {
+    // the deployment stops to be confirmed and then to be elevated, so there
+    // is no starting one with nobody to confirm it, or to see the prompt
+    if !can_confirm(*answer != Answer::Ask) || !can_elevate(*answer != Answer::DryRun) {
         return Ok(ExitCode::FAILURE);
     }
 

@@ -9,7 +9,7 @@ use {
         deploy::{self, Answer, Outcome},
         generation::Activation,
         git, lock,
-        terminal::{Interrupts, can_confirm, done, hold_stops, note, step, stopped},
+        terminal::{Interrupts, can_confirm, can_elevate, done, hold_stops, note, step, stopped},
     },
     git2::Repository,
 };
@@ -25,8 +25,8 @@ pub(in crate::cli) fn upgrade(
     // asked at the end but answered for here: an update runs to a rebuild,
     // the rebuild stops to be confirmed, and there is nothing to be gained
     // from locking new inputs in and committing them on the way to a
-    // question nobody is there to answer
-    if !can_confirm(*answer != Answer::Ask) {
+    // question nobody is there to answer, or a prompt nobody is there to see
+    if !can_confirm(*answer != Answer::Ask) || !can_elevate(*answer != Answer::DryRun) {
         return Ok(ExitCode::FAILURE);
     }
 

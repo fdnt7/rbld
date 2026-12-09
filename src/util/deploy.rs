@@ -209,11 +209,6 @@ pub fn deploy(
         // nh says it failed, which is not to say nothing changed: a unit that
         // would not restart fails the switch after the profile has moved
         if !decision.activation.reached(&new)? {
-            // with no terminal to read a password on, the likeliest reason
-            // is that nh could not elevate, which its own output buries
-            if !has_tty() {
-                note("sudo had no terminal; set SUDO_ASKPASS or NH_ELEVATION_STRATEGY");
-            }
             return Ok(Outcome::NotDeployed("the system was not activated"));
         }
 
@@ -372,12 +367,6 @@ fn adopt_notes(repo: &Repository, workdir: &str, host: &str, notes_ref: &str) {
     if let Err(e) = note::adopt(repo, workdir, &remote, notes_ref) {
         warn(&format!("the notes were not fetched: {e:#}"));
     }
-}
-
-/// whether there is a controlling terminal, which is where sudo reads a
-/// password, whatever stdin is
-fn has_tty() -> bool {
-    std::fs::File::open("/dev/tty").is_ok()
 }
 
 fn activate(activation: Activation, generation: &Generation) -> std::io::Result<ExitStatus> {

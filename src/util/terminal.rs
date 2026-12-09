@@ -81,6 +81,40 @@ pub fn can_confirm(answered: bool) -> bool {
     false
 }
 
+/// what nh is told to elevate by: the name it reads, and the one it went by
+/// before, which it still falls back to
+const ELEVATION: [&str; 2] = ["NH_ELEVATION_STRATEGY", "NH_ELEVATION_PROGRAM"];
+
+/// whether an activation, where it `activates` at all, would be elevated by
+/// way of a prompt somebody sees, saying what is missing where it would not
+///
+/// nh left to choose elevates through sudo, and sudo with no controlling
+/// terminal prompts where nobody looks: a fingerprint reader waits with
+/// nothing on the screen to say so, and may take a touch meant for another
+/// prompt, approving what it was never given for. Told how to elevate, nh is
+/// taken at its word: what it was told to use is the teller's to have work.
+pub fn can_elevate(activates: bool) -> bool {
+    let told = ELEVATION
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !activates || told || has_tty() {
+        return true;
+    }
+
+    stopped(
+        "nothing would show the elevation prompt without a terminal",
+        "set NH_ELEVATION_STRATEGY, e.g. to run0 for a polkit dialog",
+    );
+
+    false
+}
+
+/// whether there is a controlling terminal, which is where sudo prompts,
+/// whatever stdin is
+fn has_tty() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
+}
+
 /// what stands above the line about to be said, and so whether a label has
 /// anything to be set apart from: one of [`NOTHING`], [`QUIET_STEP`] and
 /// [`SOMETHING`]
