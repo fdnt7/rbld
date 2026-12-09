@@ -8,7 +8,7 @@ use {
     clap::CommandFactory as _,
     command::{Command, check::CheckCommand},
     flake::Flake,
-    given::{Message, Yes},
+    given::{Answered, Message},
 };
 
 /// Deploy this host's NixOS configuration, committing and recording it
@@ -21,7 +21,7 @@ pub struct Cli {
     #[command(flatten)]
     asked: Asked,
     #[command(flatten)]
-    yes: Yes,
+    answered: Answered,
     #[command(flatten)]
     message: Message,
     #[command(flatten)]
@@ -34,22 +34,26 @@ impl Cli {
             None => command::deploy::deploy(
                 &resolve(self.flake),
                 self.asked.activation(),
-                self.yes.given(),
+                &self.answered.answer(),
                 read(self.message, None).as_deref(),
             ),
             Some(Command::Deploy {
                 asked,
-                yes,
+                answered,
                 message,
                 flake,
             }) => command::deploy::deploy(
                 &resolve(flake),
                 asked.activation(),
-                yes.given(),
+                &answered.answer(),
                 read(message, Some("deploy")).as_deref(),
             ),
-            Some(Command::Upgrade { asked, yes, flake }) => {
-                command::upgrade::upgrade(&resolve(flake), asked.activation(), yes.given())
+            Some(Command::Upgrade {
+                asked,
+                answered,
+                flake,
+            }) => {
+                command::upgrade::upgrade(&resolve(flake), asked.activation(), &answered.answer())
             }
             Some(Command::Reword { message, flake }) => {
                 command::reword::reword(&resolve(flake), read(message, Some("reword")).as_deref())

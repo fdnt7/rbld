@@ -403,6 +403,13 @@ pub enum CaughtUp {
         from: Oid,
         to: Oid,
     },
+    /// head is behind, at `from`, and could be fast forwarded to `to`, but
+    /// was asked to be left where it is
+    Behind {
+        upstream: String,
+        from: Oid,
+        to: Oid,
+    },
     /// the remote could not be fetched from, as it cannot with no network;
     /// `why` is the first line of what git said, the one naming the cause,
     /// git's own advice after it being about access, which is seldom it
@@ -430,10 +437,16 @@ pub enum CaughtUp {
 /// `also` is a refspec to fetch along with the remote's own, given the remote:
 /// what else the caller wants of it while it is being asked anyway, a fetch
 /// being a round trip however much it brings.
+///
+/// Not `forward`, head is left where it is, and how far it could go is handed
+/// back instead: a fetch only ever moves what the remote has, which is
+/// nothing of anybody's here. Whether the fast forward would be blocked is
+/// told as git tells it, by a change here to a file it would change.
 pub fn catch_up(
     repo: &Repository,
     workdir: &str,
     also: &dyn Fn(&str) -> String,
+    forward: bool,
 ) -> anyhow::Result<CaughtUp> {
     let head = repo.head()?;
     let Some(branch) = head.name().ok().filter(|_| head.is_branch()) else {
@@ -492,6 +505,29 @@ pub fn catch_up(
         });
     }
 
+    if !forward {
+        let incoming = changed_between(repo, ours, theirs)?;
+        let clashing: Vec<_> = changed_paths(repo)?
+            .into_iter()
+            .filter(|path| incoming.contains(path))
+            .collect();
+        if !clashing.is_empty() {
+            return Ok(CaughtUp::Blocked {
+                upstream: name,
+                why: format!(
+                    "the changes here to {} would be overwritten",
+                    clashing.join(", ")
+                ),
+            });
+        }
+
+        return Ok(CaughtUp::Behind {
+            upstream: name,
+            from: ours,
+            to: theirs,
+        });
+    }
+
     let merged = {
         let _interrupts = Interrupts::held()?;
         Command::new("git")
@@ -513,6 +549,129 @@ pub fn catch_up(
         from: ours,
         to: theirs,
     })
+}
+
+/// every path the tree of `to` has otherwise than the tree of `from`
+fn changed_between(repo: &Repository, from: Oid, to: Oid) -> anyhow::Result<HashSet<String>> {
+    let tree = |oid| repo.find_commit(oid).and_then(|commit| commit.tree());
+    let diff = repo.diff_tree_to_tree(Some(&tree(from)?), Some(&tree(to)?), None)?;
+
+    Ok(diff
+        .deltas()
+        .flat_map(|delta| [delta.old_file(), delta.new_file()])
+        .filter_map(|file| file.path().and_then(Path::to_str).map(str::to_owned))
+        .collect())
+}
+
+/// a checkout of its own, in a directory of its own, that a dry run does
+/// everything in that a deployment does in the one checked out, and that
+/// goes, directory and all, once this does
+///
+/// Nothing is done to the checkout it is made from: the branch, the index and
+/// the work tree are as they were found, and a commit made here is on no
+/// branch, to be collected as garbage. What it shares is what every checkout
+/// of the repository does, its objects and refs, the notes among them.
+pub struct Scratch {
+    /// the checkout this was made from, which keeps the record of it
+    from: String,
+    /// where it is, under a directory that goes with it
+    path: String,
+    _dir: tempfile::TempDir,
+}
+
+impl Scratch {
+    /// checks out `commit` on its own, with the changes `workdir` has to the
+    /// files it tracks carried over and staged, as a deployment would stage
+    /// them before committing
+    ///
+    /// They are carried as a patch against head, and the scratch checkout may
+    /// be of a commit after it, so it is for the caller to have made sure, as
+    /// [`catch_up`] does, that nothing between the two touches them.
+    pub fn of(workdir: &str, commit: Oid) -> anyhow::Result<Self> {
+        let dir = tempfile::Builder::new().prefix("rbld-").tempdir()?;
+        let path = dir
+            .path()
+            .join("checkout")
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("the scratch directory is not UTF-8"))?
+            .to_owned();
+
+        let added = Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["worktree", "add", "--quiet", "--detach"])
+            .arg(&path)
+            .arg(commit.to_string())
+            .output()?;
+        if !added.status.success() {
+            anyhow::bail!(
+                "git worktree add: {}",
+                String::from_utf8_lossy(&added.stderr).trim()
+            );
+        }
+
+        // made before the changes are carried, so as to go again however
+        // that turns out
+        let scratch = Self {
+            from: workdir.to_owned(),
+            path,
+            _dir: dir,
+        };
+
+        let changes = Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .args(["diff", "--binary", "HEAD"])
+            .output()?;
+        if !changes.status.success() {
+            anyhow::bail!(
+                "git diff: {}",
+                String::from_utf8_lossy(&changes.stderr).trim()
+            );
+        }
+        if changes.stdout.is_empty() {
+            return Ok(scratch);
+        }
+
+        let mut apply = Command::new("git")
+            .arg("-C")
+            .arg(&scratch.path)
+            .args(["apply", "--index", "--binary"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        apply
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("git apply: no stdin"))?
+            .write_all(&changes.stdout)?;
+        let applied = apply.wait_with_output()?;
+        if !applied.status.success() {
+            anyhow::bail!(
+                "git apply: {}",
+                String::from_utf8_lossy(&applied.stderr).trim()
+            );
+        }
+
+        Ok(scratch)
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // what is left of one that could not be removed is git's to prune,
+        // its directory being gone with the temporary one around it
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&self.from)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .output();
+    }
 }
 
 /// a commit a catch up brought in

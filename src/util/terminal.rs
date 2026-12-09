@@ -61,21 +61,21 @@ pub fn has_terminal() -> bool {
     std::io::stdin().is_terminal()
 }
 
-/// whether the activation can be confirmed, on a terminal or by `yes` ahead
-/// of it, saying what is missing where it cannot
+/// whether the activation can be confirmed, on a terminal or by `answered`
+/// ahead of it, saying what is missing where it cannot
 ///
 /// a deployment stops to be confirmed, and one with nobody to confirm it is
 /// better off saying so before it starts than after it has done the work
 /// leading up to the question. Every other question has an answer to fall
 /// back on without a terminal, and is given it: see [`key`].
-pub fn can_confirm(yes: bool) -> bool {
-    if yes || has_terminal() {
+pub fn can_confirm(answered: bool) -> bool {
+    if answered || has_terminal() {
         return true;
     }
 
     stopped(
         "cannot confirm the activation without a terminal",
-        "pass --yes to confirm it ahead",
+        "pass --yes or --confirm to confirm it ahead, or --dry-run to only look",
     );
 
     false

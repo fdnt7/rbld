@@ -49,6 +49,16 @@ impl Generation {
         &self.0
     }
 
+    /// the hash its store path opens with, which names this build and no
+    /// other: the same source builds to the same one, wherever it is built
+    pub fn hash(&self) -> &str {
+        self.0
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('-'))
+            .map_or("", |(hash, _)| hash)
+    }
+
     /// what `self` differs from `running` in that only a reboot takes up,
     /// one reason for each, and none where a switch would do
     ///

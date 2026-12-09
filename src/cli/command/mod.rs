@@ -10,10 +10,10 @@ use {
     super::{
         Flake,
         activation::Asked,
-        given::{Message, Yes},
+        given::{Answered, Message},
     },
     crate::util::{
-        git::{self, CaughtUp},
+        git::{self, CaughtUp, Scratch},
         render::{DISALLOWED, HEADLINE, NOTE, file_path, headed, paint, rooted},
         scope::Scope,
         terminal::{key, note, quiet_step, refuse, refuse_because, say, stopped, warn},
@@ -37,7 +37,7 @@ pub(super) enum Command {
         #[command(flatten)]
         asked: Asked,
         #[command(flatten)]
-        yes: Yes,
+        answered: Answered,
         #[command(flatten)]
         message: Message,
         #[command(flatten)]
@@ -48,7 +48,7 @@ pub(super) enum Command {
         #[command(flatten)]
         asked: Asked,
         #[command(flatten)]
-        yes: Yes,
+        answered: Answered,
         #[command(flatten)]
         flake: Flake,
     },
@@ -112,13 +112,34 @@ fn refuse_split(headline: &str, workdir: &str, scopes: &BTreeMap<Scope, Vec<Stri
 /// deploying without it would be deploying an older configuration than there
 /// is. A fast forward made here stays, whatever becomes of the deployment: it
 /// brings in what is already published rather than anything of rbld's making.
-fn catch_up(repo: &Repository, workdir: &str, host: &str) -> anyhow::Result<bool> {
+///
+/// Hands back the commit to deploy from, being head once caught up, or
+/// nothing where the deployment is not to go on. A dry run is not `forward`:
+/// the commit handed back is the one head would be fast forwarded to, and
+/// head is left where it is.
+fn catch_up(
+    repo: &Repository,
+    workdir: &str,
+    host: &str,
+    forward: bool,
+) -> anyhow::Result<Option<Oid>> {
     // a retry fetches again from the top, nothing having been done yet
     loop {
         quiet_step("catching up with the remote");
 
-        match git::catch_up(repo, workdir, &crate::util::note::seen_refspec)? {
+        match git::catch_up(repo, workdir, &crate::util::note::seen_refspec, forward)? {
             CaughtUp::Current => {}
+            CaughtUp::Behind { upstream, from, to } => {
+                let incoming = git::incoming(repo, from, to, host)?;
+                let count = incoming.len();
+                let commits = if count == 1 { "commit" } else { "commits" };
+                note(format!(
+                    "would fast forward {count} {commits} from {upstream}; the build includes them"
+                ));
+                say(listing(repo, from, to, &incoming)?.to_string().trim_end());
+
+                return Ok(Some(to));
+            }
             // a note, but not dimmed as an aside: what is built and compared below
             // is what came in as well as anything here, and a comparison holding
             // more than the commit made here is not to be taken for a mistake
@@ -146,7 +167,7 @@ fn catch_up(repo: &Repository, workdir: &str, host: &str) -> anyhow::Result<bool
                             &format!("not deployed without fetching from {remote}"),
                             "nothing is changed; run it again once the network is back",
                         );
-                        return Ok(false);
+                        return Ok(None);
                     }
                 }
             }
@@ -159,7 +180,7 @@ fn catch_up(repo: &Repository, workdir: &str, host: &str) -> anyhow::Result<bool
                     &format!("head and {upstream} have diverged"),
                     &format!("{ahead} here and {behind} there; rebase or merge, then deploy again"),
                 );
-                return Ok(false);
+                return Ok(None);
             }
             CaughtUp::Blocked { upstream, why } => {
                 refuse(
@@ -169,12 +190,31 @@ fn catch_up(repo: &Repository, workdir: &str, host: &str) -> anyhow::Result<bool
                     ),
                     paint(NOTE, &why),
                 );
-                return Ok(false);
+                return Ok(None);
             }
         }
 
-        return Ok(true);
+        return Ok(Some(repo.head()?.peel_to_commit()?.id()));
     }
+}
+
+/// for a dry run, a scratch checkout of `base` with the changes `workdir` has
+/// carried over, and the repository as seen from it, for everything after
+/// the catch up to be done in; for anything else, nothing, it being done in
+/// `workdir` itself
+fn scratch(
+    dry_run: bool,
+    workdir: &str,
+    base: Oid,
+) -> anyhow::Result<Option<(Scratch, Repository)>> {
+    if !dry_run {
+        return Ok(None);
+    }
+
+    let scratch = Scratch::of(workdir, base)?;
+    let repo = Repository::open(scratch.path())?;
+
+    Ok(Some((scratch, repo)))
 }
 
 /// what to do where the remote could not be fetched from

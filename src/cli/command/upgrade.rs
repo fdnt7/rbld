@@ -6,7 +6,7 @@ use std::{
 use {
     super::refuse_dirty,
     crate::util::{
-        deploy::{self, Outcome},
+        deploy::{self, Answer, Outcome},
         generation::Activation,
         git, lock,
         terminal::{Interrupts, can_confirm, done, hold_stops, note, step, stopped},
@@ -20,13 +20,13 @@ const FLAKE_LOCK: &str = "flake.lock";
 pub(in crate::cli) fn upgrade(
     flake: &str,
     asked: Option<Activation>,
-    yes: bool,
+    answer: &Answer,
 ) -> anyhow::Result<ExitCode> {
     // asked at the end but answered for here: an update runs to a rebuild,
     // the rebuild stops to be confirmed, and there is nothing to be gained
     // from locking new inputs in and committing them on the way to a
     // question nobody is there to answer
-    if !can_confirm(yes) {
+    if !can_confirm(*answer != Answer::Ask) {
         return Ok(ExitCode::FAILURE);
     }
 
@@ -52,9 +52,17 @@ pub(in crate::cli) fn upgrade(
     // catch up brings in is said of whether it can change this host
     let host = hostname::get()?.to_string_lossy().into_owned();
     let caught_from = repo.head()?.target();
-    if !super::catch_up(&repo, workdir, &host)? {
+    let dry_run = *answer == Answer::DryRun;
+    let Some(base) = super::catch_up(&repo, workdir, &host, !dry_run)? else {
         return Ok(ExitCode::FAILURE);
-    }
+    };
+
+    // a dry run updates, commits and builds in a checkout of its own, of the
+    // commit the upgrade would be made from, and leaves this one as it is
+    let scratch = super::scratch(dry_run, workdir, base)?;
+    let (repo, workdir) = scratch
+        .as_ref()
+        .map_or((&repo, workdir), |(scratch, repo)| (repo, scratch.path()));
 
     step("updating flake inputs");
 
@@ -76,7 +84,7 @@ pub(in crate::cli) fn upgrade(
     // written before it stopped is another matter, and goes back the way
     // everything else this command writes goes back
     if !status.success() {
-        git::undo(&repo, &repo.head()?.peel_to_commit()?, FLAKE_LOCK)?;
+        git::undo(repo, &repo.head()?.peel_to_commit()?, FLAKE_LOCK)?;
 
         stopped(
             "the flake inputs were not updated",
@@ -93,7 +101,7 @@ pub(in crate::cli) fn upgrade(
         // deployment on the same clean tree would deploy it
         if repo.head()?.target() != caught_from {
             note("flake inputs are already current; deploying anyway");
-            return super::deploy::deploy_clean(&repo, workdir, &host, asked, yes);
+            return super::deploy::deploy_clean(repo, workdir, &host, asked, answer);
         }
 
         done("flake inputs are already current");
@@ -129,7 +137,7 @@ pub(in crate::cli) fn upgrade(
     // the head we came in on rather than to the current one, so that a
     // commit git managed to make before failing goes with it
     if !git::commit(workdir, &commit_content, &[FLAKE_LOCK])? {
-        git::undo(&repo, &old_head, FLAKE_LOCK)?;
+        git::undo(repo, &old_head, FLAKE_LOCK)?;
 
         stopped(
             "could not commit the lock file",
@@ -147,16 +155,23 @@ pub(in crate::cli) fn upgrade(
     // a deployment that never happened, for whatever reason, takes the
     // commit standing behind it along with it, for the same reason the
     // failed commit above takes the update with it
-    let headline = match deploy::deploy(&repo, workdir, &host, asked, yes, &mut |_| Ok(true)) {
+    let headline = match deploy::deploy(repo, workdir, &host, asked, answer, &mut |_| Ok(true)) {
         Ok(Outcome::Deployed(deployment)) => {
-            deployment.record(&repo, workdir, commit.id());
+            deployment.record(repo, workdir, commit.id());
             return Ok(ExitCode::SUCCESS);
         }
+        // the scratch checkout goes on the way out, and its commit with it
+        Ok(Outcome::Previewed) => return Ok(ExitCode::SUCCESS),
         Ok(Outcome::NotDeployed(headline)) => headline.to_owned(),
         Err(e) => format!("{e:#}"),
     };
 
-    git::undo(&repo, &old_head, FLAKE_LOCK)?;
+    if dry_run {
+        stopped(&headline, "nothing is changed");
+        return Ok(ExitCode::FAILURE);
+    }
+
+    git::undo(repo, &old_head, FLAKE_LOCK)?;
 
     stopped(
         &headline,

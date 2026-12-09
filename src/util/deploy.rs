@@ -32,6 +32,23 @@ pub enum Outcome {
     /// headline says; nothing was activated, and whatever was committed for it
     /// goes
     NotDeployed(&'static str),
+    /// a dry run, built and shown and said so, and never activated
+    Previewed,
+}
+
+/// how the question a deployment stops on is answered
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// on the terminal, once what moves is shown
+    Ask,
+    /// yes, ahead, whatever is built
+    Yes,
+    /// yes, ahead, for the generation of this hash alone, as a dry run built
+    /// it: anything else built is not what was looked at
+    Confirmed(String),
+    /// not asked: the deployment stops where it would be, having shown what
+    /// moves, and is never activated
+    DryRun,
 }
 
 /// the headline for a deployment given up on being told to stop
@@ -60,7 +77,7 @@ pub struct Deployment {
 }
 
 /// deploys what `workdir` has checked out on `host`, as `asked` or else as
-/// decided, asking first unless `yes` has answered already
+/// decided, asking first unless `answer` has answered already
 ///
 /// An error is only ever one met before anything was activated, so a caller
 /// can treat it as [`Outcome::NotDeployed`]. Once something is, what goes
@@ -75,29 +92,16 @@ pub fn deploy(
     workdir: &str,
     host: &str,
     asked: Option<Activation>,
-    yes: bool,
+    answer: &Answer,
     ready: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Outcome> {
     if told_to_stop() {
         return Ok(Outcome::NotDeployed(STOPPED));
     }
 
-    step("building the system");
-
-    // the out link keeps the build from being collected between being built
-    // and being activated, and goes with the directory once the activation
-    // has a profile of its own to keep it
-    let dir = tempfile::Builder::new().prefix("rbld-").tempdir()?;
-    let link = dir.path().join("result");
-    let built = Command::new("nh")
-        .args(["os", "build", "--diff", "never", "--out-link"])
-        .arg(&link)
-        .arg(workdir)
-        .status()?;
-
-    if !built.success() {
+    let Some((_kept, new)) = build(workdir)? else {
         return Ok(Outcome::NotDeployed("the system was not built"));
-    }
+    };
 
     // a stop that came while nh was building, and so did not end it, is
     // heeded here, before anything is asked or activated
@@ -105,22 +109,22 @@ pub fn deploy(
         return Ok(Outcome::NotDeployed(STOPPED));
     }
 
-    let new = Generation::at(&link)?;
+    // the same source builds to the same generation, so another one is
+    // another source than the dry run's: pushed or changed since, and never
+    // looked at
+    if let Answer::Confirmed(confirmed) = answer
+        && new.hash() != confirmed
+    {
+        note(format!("built {}, not {confirmed}", new.hash()));
+        return Ok(Outcome::NotDeployed(
+            "the generation built is not the one confirmed",
+        ));
+    }
+
     let decision = Decision::new(asked, &new)?;
     let replaced = decision.activation.replaces()?;
     let notes_ref = note::notes_ref(host);
-
-    // a clone with none of this host's notes yet, which is to say a fresh one,
-    // takes up the remote's before asking them where this deployment is from
-    if let Some(remote) = note::remote(repo)
-        && repo.refname_to_id(&notes_ref).is_err()
-    {
-        quiet_step(&format!("fetching the notes of {host} from {remote}"));
-
-        if let Err(e) = note::adopt(repo, workdir, &remote, &notes_ref) {
-            warn(&format!("the notes were not fetched: {e:#}"));
-        }
-    }
+    adopt_notes(repo, workdir, host, &notes_ref);
 
     let from = note::deployed_from(repo, &notes_ref, &replaced)?;
     let deployment = |activation, diff| Deployment {
@@ -153,6 +157,15 @@ pub fn deploy(
             note(&already);
         }
 
+        if *answer == Answer::DryRun {
+            done(&nothing_to_deploy(
+                host,
+                decision.activation,
+                "this generation",
+            ));
+            return Ok(Outcome::Previewed);
+        }
+
         if !ready(&already)? {
             return Ok(Outcome::NotDeployed(NOT_READY));
         }
@@ -163,7 +176,17 @@ pub fn deploy(
     let verb = decision.activation.verb();
     // what moves is shown all the same: answered ahead, the question is
     // skipped, not what it would have been asked about
-    let yes = yes || ask(&format!("{verb} to this generation?"))?;
+    let yes = match answer {
+        Answer::Ask => ask(&format!("{verb} to this generation?"))?,
+        Answer::Yes | Answer::Confirmed(_) => true,
+        Answer::DryRun => {
+            done(&format!(
+                "would {verb}; confirm with --confirm {}",
+                new.hash()
+            ));
+            return Ok(Outcome::Previewed);
+        }
+    };
 
     // a stop that came while the question stood outranks its answer
     if told_to_stop() {
@@ -294,6 +317,46 @@ fn already(activation: Activation, source: &Source) -> String {
         Source::Same => format!("the system {what} this tree"),
         Source::Changed(from) => format!("what changed since {from} does not reach this system"),
         Source::Unknown => format!("the system {what} this generation"),
+    }
+}
+
+/// builds what `workdir` has checked out, handing back the generation and
+/// what keeps it from being collected, which it is not for longer than that
+/// lives; nothing where nh fails, having said why
+fn build(workdir: &str) -> io::Result<Option<(tempfile::TempDir, Generation)>> {
+    step("building the system");
+
+    // the out link keeps the build from being collected between being built
+    // and being activated, and goes with the directory once the activation
+    // has a profile of its own to keep it
+    let dir = tempfile::Builder::new().prefix("rbld-").tempdir()?;
+    let link = dir.path().join("result");
+    let built = Command::new("nh")
+        .args(["os", "build", "--diff", "never", "--out-link"])
+        .arg(&link)
+        .arg(workdir)
+        .status()?;
+
+    if !built.success() {
+        return Ok(None);
+    }
+
+    let generation = Generation::at(&link)?;
+    Ok(Some((dir, generation)))
+}
+
+/// takes up the remote's notes of `host` where there are none here, which
+/// is to say in a fresh clone, before they are asked where a deployment is
+/// from; saying rather than failing where that goes wrong
+fn adopt_notes(repo: &Repository, workdir: &str, host: &str, notes_ref: &str) {
+    let Some(remote) = note::remote(repo).filter(|_| repo.refname_to_id(notes_ref).is_err()) else {
+        return;
+    };
+
+    quiet_step(&format!("fetching the notes of {host} from {remote}"));
+
+    if let Err(e) = note::adopt(repo, workdir, &remote, notes_ref) {
+        warn(&format!("the notes were not fetched: {e:#}"));
     }
 }
 

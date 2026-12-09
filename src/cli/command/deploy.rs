@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use {
     super::refuse_split,
     crate::util::{
-        deploy::{self, Outcome},
+        deploy::{self, Answer, Outcome},
         generation::Activation,
         git,
         message::{self, For, GaveUp, PLACEHOLDER},
@@ -31,12 +31,12 @@ use {
 pub(in crate::cli) fn deploy(
     flake: &str,
     asked: Option<Activation>,
-    yes: bool,
+    answer: &Answer,
     given: Option<&str>,
 ) -> anyhow::Result<ExitCode> {
     // the deployment stops to be confirmed, so there is no starting one
     // with nobody to confirm it, on a terminal or ahead
-    if !can_confirm(yes) {
+    if !can_confirm(*answer != Answer::Ask) {
         return Ok(ExitCode::FAILURE);
     }
 
@@ -60,49 +60,33 @@ pub(in crate::cli) fn deploy(
         return Ok(ExitCode::FAILURE);
     }
 
-    if !super::catch_up(&repo, workdir, &host)? {
-        return Ok(ExitCode::FAILURE);
-    }
-
-    let paths = git::changed_paths(&repo)?;
-
-    if paths.is_empty() {
-        return deploy_clean(&repo, workdir, &host, asked, yes);
-    }
-
-    let scopes = scope::group(paths, &git::hosts(&repo)?);
-
-    // a commit is about one part of the configuration, as the hook has it,
-    // and this one would be no different
-    let Some(scope) = scopes.keys().next().filter(|_| scopes.len() == 1) else {
-        refuse_split(
-            &format!(
-                "cannot deploy changes spanning {} scopes; commit them one scope at a time",
-                scopes.len()
-            ),
-            workdir,
-            &scopes,
-        );
+    let dry_run = *answer == Answer::DryRun;
+    let Some(base) = super::catch_up(&repo, workdir, &host, !dry_run)? else {
         return Ok(ExitCode::FAILURE);
     };
 
-    // another host's configuration is never built here, so deploying it
-    // here would say nothing of it
-    if let Scope::Host(other) = scope
-        && *other != host
-    {
-        refuse_because(
-            &format!("cannot deploy changes to {other} on {host}"),
-            &format!("deploy them on {other} instead"),
-        );
-        return Ok(ExitCode::FAILURE);
+    // a dry run does all that follows in a checkout of its own, of the commit
+    // the deployment would be made from, and leaves this one as it is
+    let scratch = super::scratch(dry_run, workdir, base)?;
+    let (repo, workdir) = scratch
+        .as_ref()
+        .map_or((&repo, workdir), |(scratch, repo)| (repo, scratch.path()));
+
+    let paths = git::changed_paths(repo)?;
+
+    if paths.is_empty() {
+        return deploy_clean(repo, workdir, &host, asked, answer);
     }
+
+    let Some(scope) = one_scope(paths, &git::hosts(repo)?, workdir, &host) else {
+        return Ok(ExitCode::FAILURE);
+    };
 
     let Some(Committed {
         old_head,
         old_index,
         given,
-    }) = commit(&repo, workdir, scope, given)?
+    }) = commit(repo, workdir, &scope, given, dry_run)?
     else {
         return Ok(ExitCode::FAILURE);
     };
@@ -115,12 +99,12 @@ pub(in crate::cli) fn deploy(
     // from, rather than written again; one given has no use for it
     let kept = given
         .is_none()
-        .then(|| message::kept(&repo, For::Deploy))
+        .then(|| message::kept(repo, For::Deploy))
         .flatten();
-    let start = kept.clone().unwrap_or_else(|| placeholder(scope));
+    let start = kept.clone().unwrap_or_else(|| placeholder(&scope));
     let mut message = None;
     let mut gave_up = None;
-    let outcome = deploy::deploy(&repo, workdir, &host, asked, yes, &mut |moved| {
+    let outcome = deploy::deploy(repo, workdir, &host, asked, answer, &mut |moved| {
         // the commit has its message already
         if given.is_some() {
             return Ok(true);
@@ -134,44 +118,89 @@ pub(in crate::cli) fn deploy(
     });
 
     let headline = match outcome {
+        // the scratch checkout goes on the way out, and its commit with it
+        Ok(Outcome::Previewed) => return Ok(ExitCode::SUCCESS),
         // committed under the message given, there is nothing to amend; what
         // was kept is for the changes, which are deployed now all the same
         Ok(Outcome::Deployed(deployment)) if given.is_some() => {
-            message::forget(&repo, For::Deploy);
+            message::forget(repo, For::Deploy);
 
-            deployment.record(&repo, workdir, repo.head()?.peel_to_commit()?.id());
+            deployment.record(repo, workdir, repo.head()?.peel_to_commit()?.id());
             return Ok(ExitCode::SUCCESS);
         }
         Ok(Outcome::Deployed(deployment)) => {
             // every deployment that gets here was given a message first
-            let message = message.unwrap_or_else(|| placeholder(scope));
+            let message = message.unwrap_or_else(|| placeholder(&scope));
 
             if git::amend(workdir, &message)? {
-                message::forget(&repo, For::Deploy);
+                message::forget(repo, For::Deploy);
             } else {
-                let kept = message::keep(&repo, For::Deploy, &message)?;
+                let kept = message::keep(repo, For::Deploy, &message)?;
                 warn(&format!(
                     "git refused the message, so the commit keeps its placeholder; amend with `git commit --amend --file {kept}`"
                 ));
             }
 
             let commit = repo.head()?.peel_to_commit()?;
-            deployment.record(&repo, workdir, commit.id());
+            deployment.record(repo, workdir, commit.id());
             return Ok(ExitCode::SUCCESS);
         }
         // a message given up says how, rather than only that it was; one
         // emptied is let go of, kept or not
         Ok(Outcome::NotDeployed(headline)) => {
             if gave_up == Some(GaveUp::Emptied) {
-                message::forget(&repo, For::Deploy);
+                message::forget(repo, For::Deploy);
             }
             gave_up.map_or(headline, GaveUp::why).to_owned()
         }
         Err(e) => format!("{e:#}"),
     };
 
-    undo(&repo, &old_head, old_index, &headline, message.as_deref())?;
+    if dry_run {
+        stopped(&headline, "nothing is changed");
+    } else {
+        undo(repo, &old_head, old_index, &headline, message.as_deref())?;
+    }
     Ok(ExitCode::FAILURE)
+}
+
+/// the one scope `paths` are in, or nothing where they are not in one that
+/// can be deployed on `host`, saying why
+fn one_scope(
+    paths: Vec<String>,
+    hosts: &std::collections::BTreeSet<String>,
+    workdir: &str,
+    host: &str,
+) -> Option<Scope> {
+    let scopes = scope::group(paths, hosts);
+
+    // a commit is about one part of the configuration, as the hook has it,
+    // and this one would be no different
+    let Some(scope) = scopes.keys().next().filter(|_| scopes.len() == 1) else {
+        refuse_split(
+            &format!(
+                "cannot deploy changes spanning {} scopes; commit them one scope at a time",
+                scopes.len()
+            ),
+            workdir,
+            &scopes,
+        );
+        return None;
+    };
+
+    // another host's configuration is never built here, so deploying it
+    // here would say nothing of it
+    if let Scope::Host(other) = scope
+        && other != host
+    {
+        refuse_because(
+            &format!("cannot deploy changes to {other} on {host}"),
+            &format!("deploy them on {other} instead"),
+        );
+        return None;
+    }
+
+    Some(scope.clone())
 }
 
 /// the changes, committed, with what to put back should their deployment not
@@ -187,11 +216,15 @@ struct Committed<'repo> {
 /// commits the changes on top of what is checked out, once the hooks take
 /// them, under the message given or else a placeholder; nothing where a hook
 /// or git refuses, with everything put back and why said
+///
+/// In a dry run's `scratch` checkout, what the pre-commit hook fixes goes
+/// with it, rather than being left to be seen.
 fn commit<'repo>(
     repo: &'repo Repository,
     workdir: &str,
     scope: &Scope,
     given: Option<&str>,
+    scratch: bool,
 ) -> anyhow::Result<Option<Committed<'repo>>> {
     // settled ahead of the commit, as in an update: the note is written with
     // the signature, and either failing later would leave a commit nothing
@@ -210,7 +243,11 @@ fn commit<'repo>(
         git::restore(repo, &old_head, old_index)?;
         stopped(
             "the pre-commit hook refused the changes",
-            "nothing is committed, and what it fixed is left in the working directory",
+            if scratch {
+                "nothing is changed"
+            } else {
+                "nothing is committed, and what it fixed is left in the working directory"
+            },
         );
         return Ok(None);
     }
@@ -277,7 +314,7 @@ pub(super) fn deploy_clean(
     workdir: &str,
     host: &str,
     asked: Option<Activation>,
-    yes: bool,
+    answer: &Answer,
 ) -> anyhow::Result<ExitCode> {
     let commit = repo.head()?.peel_to_commit()?;
 
@@ -285,11 +322,12 @@ pub(super) fn deploy_clean(
     // what became of it
     let _interrupts = Interrupts::held()?;
 
-    match deploy::deploy(repo, workdir, host, asked, yes, &mut |_| Ok(true))? {
+    match deploy::deploy(repo, workdir, host, asked, answer, &mut |_| Ok(true))? {
         Outcome::Deployed(deployment) => {
             deployment.record(repo, workdir, commit.id());
             Ok(ExitCode::SUCCESS)
         }
+        Outcome::Previewed => Ok(ExitCode::SUCCESS),
         Outcome::NotDeployed(headline) => {
             stopped(headline, "the system is as it was");
             Ok(ExitCode::FAILURE)
