@@ -186,6 +186,11 @@ pub fn deploy(
         // nh says it failed, which is not to say nothing changed: a unit that
         // would not restart fails the switch after the profile has moved
         if !decision.activation.reached(&new)? {
+            // with no terminal to read a password on, the likeliest reason
+            // is that nh could not elevate, which its own output buries
+            if !has_tty() {
+                note("sudo had no terminal; set SUDO_ASKPASS or NH_ELEVATION_STRATEGY");
+            }
             return Ok(Outcome::NotDeployed("the system was not activated"));
         }
 
@@ -290,6 +295,12 @@ fn already(activation: Activation, source: &Source) -> String {
         Source::Changed(from) => format!("what changed since {from} does not reach this system"),
         Source::Unknown => format!("the system {what} this generation"),
     }
+}
+
+/// whether there is a controlling terminal, which is where sudo reads a
+/// password, whatever stdin is
+fn has_tty() -> bool {
+    std::fs::File::open("/dev/tty").is_ok()
 }
 
 fn activate(activation: Activation, generation: &Generation) -> std::io::Result<ExitStatus> {
