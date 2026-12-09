@@ -55,20 +55,27 @@ pub fn fatal(error: &anyhow::Error) {
     say(labelled(FATAL, "fatal", error));
 }
 
-/// whether there is a terminal to run in front of, saying what is missing
-/// where there is not
-///
-/// a command that stops to be answered has nothing to stop for otherwise, and
-/// is better off saying so before it starts than after it has done the work
-/// leading up to the question.
+/// whether there is a terminal to answer questions on, which is to say
+/// whether stdin is one
 pub fn has_terminal() -> bool {
-    if std::io::stdin().is_terminal() {
+    std::io::stdin().is_terminal()
+}
+
+/// whether the activation can be confirmed, on a terminal or by `yes` ahead
+/// of it, saying what is missing where it cannot
+///
+/// a deployment stops to be confirmed, and one with nobody to confirm it is
+/// better off saying so before it starts than after it has done the work
+/// leading up to the question. Every other question has an answer to fall
+/// back on without a terminal, and is given it: see [`key`].
+pub fn can_confirm(yes: bool) -> bool {
+    if yes || has_terminal() {
         return true;
     }
 
     stopped(
-        "cannot run without a terminal",
-        "there is a question to answer on the way through, and it is read from a terminal",
+        "cannot confirm the activation without a terminal",
+        "pass --yes to confirm it ahead",
     );
 
     false
@@ -227,11 +234,20 @@ pub fn ask(question: &str) -> anyhow::Result<bool> {
 
 /// puts `prompt` and reads a single key as the answer, ctrl-c included, as
 /// [`ask`] does; nothing where there is no key to read, the terminal having
-/// gone
+/// gone, or there never having been one
+///
+/// what a caller makes of nothing is its answer for nobody being there, and
+/// every caller makes the one that does least: no, or quit. The prompt is put
+/// all the same, so that a log of the run has the question as well as what
+/// the caller says was made of it.
 pub fn key(prompt: &str) -> anyhow::Result<Option<u8>> {
     let mut stderr = anstream::stderr();
     let _ = write!(stderr, "{}{} ", gap(), paint(HEADLINE, prompt));
     let _ = stderr.flush();
+
+    if !has_terminal() {
+        return Ok(None);
+    }
 
     let mut key = [0];
     let read = {

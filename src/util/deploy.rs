@@ -60,7 +60,7 @@ pub struct Deployment {
 }
 
 /// deploys what `workdir` has checked out on `host`, as `asked` or else as
-/// decided
+/// decided, asking first unless `yes` has answered already
 ///
 /// An error is only ever one met before anything was activated, so a caller
 /// can treat it as [`Outcome::NotDeployed`]. Once something is, what goes
@@ -75,6 +75,7 @@ pub fn deploy(
     workdir: &str,
     host: &str,
     asked: Option<Activation>,
+    yes: bool,
     ready: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
 ) -> anyhow::Result<Outcome> {
     if told_to_stop() {
@@ -160,7 +161,9 @@ pub fn deploy(
 
     let diff = compare(&replaced, &new, &decision)?;
     let verb = decision.activation.verb();
-    let yes = ask(&format!("{verb} to this generation?"))?;
+    // what moves is shown all the same: answered ahead, the question is
+    // skipped, not what it would have been asked about
+    let yes = yes || ask(&format!("{verb} to this generation?"))?;
 
     // a stop that came while the question stood outranks its answer
     if told_to_stop() {

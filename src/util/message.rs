@@ -96,9 +96,9 @@ pub fn write(
                 }
                 // asked again, on a line of its own
                 Some(None) => say(""),
-                // the terminal has gone
+                // the terminal has gone, or there never was one
                 None => {
-                    say("");
+                    say("quit");
                     break false;
                 }
             }
@@ -112,6 +112,19 @@ pub fn write(
         refused = true;
         above = REFUSED;
     }
+}
+
+/// checks a message given rather than written, as [`tidied`], with the
+/// message hook, handing it back as the hook left it, or why not
+///
+/// There is no editing it again: it was given so that nobody would have to
+/// write it, and one the hook refuses is the giver's to give again, the hook
+/// having said why. A placeholder is not looked for, there being none offered
+/// to be left in.
+pub fn given(workdir: &str, message: &str) -> anyhow::Result<Result<String, GaveUp>> {
+    step("running the commit-msg hook");
+
+    Ok(git::check_message(workdir, message)?.ok_or(GaveUp::Refused))
 }
 
 /// how a message came to be given up, which the command giving up on it
@@ -128,6 +141,10 @@ pub enum GaveUp {
     NotEditedAgain,
     /// rbld was told to stop while it was being written
     Stopped,
+    /// given rather than written, and refused by the message hook
+    Refused,
+    /// given rather than written, and the very one the commit has
+    Same,
 }
 
 impl GaveUp {
@@ -139,6 +156,8 @@ impl GaveUp {
             Self::EditorFailed => "the editor exited with an error",
             Self::NotEditedAgain => "the refused message was not edited again",
             Self::Stopped => "rbld was told to stop",
+            Self::Refused => "the commit-msg hook refused the message given",
+            Self::Same => "the commit already has the message given",
         }
     }
 }
@@ -168,14 +187,25 @@ fn offer(message: &str, above: &str, below: &str) -> String {
 /// scissors line, without comments, trailing spaces, or blank lines at either
 /// end or more than one in a row, as `git stripspace --strip-comments` has it
 fn cleaned(text: &str) -> String {
+    tidy(
+        text.lines()
+            .take_while(|&line| line != SCISSORS)
+            .filter(|line| !line.starts_with('#')),
+    )
+}
+
+/// what git keeps of a message given rather than written in the editor:
+/// everything, comments and scissors included, but trailing spaces and blank
+/// lines at either end or more than one in a row, as `git stripspace` has it
+pub fn tidied(text: &str) -> String {
+    tidy(text.lines())
+}
+
+/// `lines` without trailing spaces, or blank lines at either end or more than
+/// one in a row, each ended, or nothing where nothing is left
+fn tidy<'a>(lines_in: impl Iterator<Item = &'a str>) -> String {
     let mut lines: Vec<&str> = vec![];
-    for line in text.lines() {
-        if line == SCISSORS {
-            break;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
+    for line in lines_in {
         let line = line.trim_end();
         if line.is_empty() && lines.last().is_none_or(|last| last.is_empty()) {
             continue;
@@ -288,5 +318,18 @@ mod tests {
             "fix(f): x\n"
         );
         assert_eq!(cleaned("# only a comment\n\n"), "");
+    }
+
+    #[test]
+    fn tidying_keeps_comments_and_scissors() {
+        assert_eq!(
+            tidied("\nfix(f): x  \n\n\n# kept\n"),
+            "fix(f): x\n\n# kept\n"
+        );
+        assert_eq!(
+            tidied(&format!("fix(f): x\n{SCISSORS}\nkept too")),
+            format!("fix(f): x\n{SCISSORS}\nkept too\n")
+        );
+        assert_eq!(tidied(" \n\n"), "");
     }
 }

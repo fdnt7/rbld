@@ -8,7 +8,7 @@ use {
         git,
         message::{self, For, GaveUp, PLACEHOLDER},
         scope::{self, Scope},
-        terminal::{Interrupts, has_terminal, hold_stops, refuse_because, step, stopped, warn},
+        terminal::{Interrupts, can_confirm, hold_stops, refuse_because, step, stopped, warn},
     },
     git2::{Commit, Oid, Repository},
 };
@@ -24,10 +24,19 @@ use {
 ///
 /// A message is given up by emptying it, or by leaving it as it was offered,
 /// as on quitting the editor without saving.
-pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::Result<ExitCode> {
+///
+/// A message `given` is committed under from the first, once the message hook
+/// takes it, and there is nothing to write later; one the hook refuses stops
+/// the deployment before anything is committed.
+pub(in crate::cli) fn deploy(
+    flake: &str,
+    asked: Option<Activation>,
+    yes: bool,
+    given: Option<&str>,
+) -> anyhow::Result<ExitCode> {
     // the deployment stops to be confirmed, so there is no starting one
-    // without a terminal to confirm it on
-    if !has_terminal() {
+    // with nobody to confirm it, on a terminal or ahead
+    if !can_confirm(yes) {
         return Ok(ExitCode::FAILURE);
     }
 
@@ -39,6 +48,18 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
     let workdir = git::workdir(&repo, flake);
     let host = hostname::get()?.to_string_lossy().into_owned();
 
+    // refused as git refuses a commit of nothing, rather than gone past: a
+    // message given for changes there are none of is a mistake about what
+    // is being deployed. Known here, ahead of the catch up, which only ever
+    // fast forwards over changes it leaves as they are
+    if given.is_some() && git::changed_paths(&repo)?.is_empty() {
+        refuse_because(
+            "nothing to commit under the message given",
+            "the working directory is clean; leave out -m and -F to deploy the commit checked out",
+        );
+        return Ok(ExitCode::FAILURE);
+    }
+
     if !super::catch_up(&repo, workdir, &host)? {
         return Ok(ExitCode::FAILURE);
     }
@@ -46,7 +67,7 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
     let paths = git::changed_paths(&repo)?;
 
     if paths.is_empty() {
-        return deploy_clean(&repo, workdir, &host, asked);
+        return deploy_clean(&repo, workdir, &host, asked, yes);
     }
 
     let scopes = scope::group(paths, &git::hosts(&repo)?);
@@ -77,47 +98,33 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
         return Ok(ExitCode::FAILURE);
     }
 
-    // settled ahead of the commit, as in an update: the note is written with
-    // the signature, and either failing later would leave a commit nothing
-    // was built from
-    repo.signature()?;
-
-    let old_head = repo.head()?.peel_to_commit()?;
-    let old_index = git::stage_tracked(&repo)?;
-
-    // the hook is run here, on the changes, rather than on the commit, which
-    // would run the message hook on a placeholder; the message hook has its
-    // turn on the message that replaces it
-    step("running the pre-commit hook");
-
-    if !git::hook(workdir, "pre-commit")? {
-        git::restore(&repo, &old_head, old_index)?;
-        stopped(
-            "the pre-commit hook refused the changes",
-            "nothing is committed, and what it fixed is left in the working directory",
-        );
+    let Some(Committed {
+        old_head,
+        old_index,
+        given,
+    }) = commit(&repo, workdir, scope, given)?
+    else {
         return Ok(ExitCode::FAILURE);
-    }
-
-    step("committing the changes");
-
-    if !git::commit(workdir, &placeholder(scope), &[])? {
-        git::restore(&repo, &old_head, old_index)?;
-        stopped("could not commit the changes", "the changes are restored");
-        return Ok(ExitCode::FAILURE);
-    }
+    };
 
     // from here to the end, a ctrl-c is for whichever program has the
     // terminal, and we stay to put things back after it
     let _interrupts = Interrupts::held()?;
 
     // a message kept from a switch that did not go through is written
-    // from, rather than written again
-    let kept = message::kept(&repo, For::Deploy);
+    // from, rather than written again; one given has no use for it
+    let kept = given
+        .is_none()
+        .then(|| message::kept(&repo, For::Deploy))
+        .flatten();
     let start = kept.clone().unwrap_or_else(|| placeholder(scope));
     let mut message = None;
     let mut gave_up = None;
-    let outcome = deploy::deploy(&repo, workdir, &host, asked, &mut |moved| {
+    let outcome = deploy::deploy(&repo, workdir, &host, asked, yes, &mut |moved| {
+        // the commit has its message already
+        if given.is_some() {
+            return Ok(true);
+        }
         let moved = moved.trim();
         match message::write(workdir, &start, moved, "undo the commit", kept.is_some())? {
             Ok(written) => message = Some(written),
@@ -127,6 +134,14 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
     });
 
     let headline = match outcome {
+        // committed under the message given, there is nothing to amend; what
+        // was kept is for the changes, which are deployed now all the same
+        Ok(Outcome::Deployed(deployment)) if given.is_some() => {
+            message::forget(&repo, For::Deploy);
+
+            deployment.record(&repo, workdir, repo.head()?.peel_to_commit()?.id());
+            return Ok(ExitCode::SUCCESS);
+        }
         Ok(Outcome::Deployed(deployment)) => {
             // every deployment that gets here was given a message first
             let message = message.unwrap_or_else(|| placeholder(scope));
@@ -157,6 +172,78 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
 
     undo(&repo, &old_head, old_index, &headline, message.as_deref())?;
     Ok(ExitCode::FAILURE)
+}
+
+/// the changes, committed, with what to put back should their deployment not
+/// go through
+struct Committed<'repo> {
+    old_head: Commit<'repo>,
+    old_index: Oid,
+    /// the message given, as the message hook left it, which the commit is
+    /// under already; nothing where the commit is under a placeholder
+    given: Option<String>,
+}
+
+/// commits the changes on top of what is checked out, once the hooks take
+/// them, under the message given or else a placeholder; nothing where a hook
+/// or git refuses, with everything put back and why said
+fn commit<'repo>(
+    repo: &'repo Repository,
+    workdir: &str,
+    scope: &Scope,
+    given: Option<&str>,
+) -> anyhow::Result<Option<Committed<'repo>>> {
+    // settled ahead of the commit, as in an update: the note is written with
+    // the signature, and either failing later would leave a commit nothing
+    // was built from
+    repo.signature()?;
+
+    let old_head = repo.head()?.peel_to_commit()?;
+    let old_index = git::stage_tracked(repo)?;
+
+    // the hook is run here, on the changes, rather than on the commit, which
+    // would run the message hook on a placeholder; the message hook has its
+    // turn on the message that replaces it
+    step("running the pre-commit hook");
+
+    if !git::hook(workdir, "pre-commit")? {
+        git::restore(repo, &old_head, old_index)?;
+        stopped(
+            "the pre-commit hook refused the changes",
+            "nothing is committed, and what it fixed is left in the working directory",
+        );
+        return Ok(None);
+    }
+
+    // a message given is checked before it is committed under, as git would
+    // check it, there being nothing to write later
+    let given = match given
+        .map(|given| message::given(workdir, given))
+        .transpose()?
+    {
+        None => None,
+        Some(Ok(taken)) => Some(taken),
+        Some(Err(why)) => {
+            git::restore(repo, &old_head, old_index)?;
+            stopped(why.why(), "nothing is committed");
+            return Ok(None);
+        }
+    };
+
+    step("committing the changes");
+
+    let message = given.clone().unwrap_or_else(|| placeholder(scope));
+    if !git::commit(workdir, &message, &[])? {
+        git::restore(repo, &old_head, old_index)?;
+        stopped("could not commit the changes", "the changes are restored");
+        return Ok(None);
+    }
+
+    Ok(Some(Committed {
+        old_head,
+        old_index,
+        given,
+    }))
 }
 
 /// puts the commit and the index back as they were found, saying why
@@ -190,6 +277,7 @@ pub(super) fn deploy_clean(
     workdir: &str,
     host: &str,
     asked: Option<Activation>,
+    yes: bool,
 ) -> anyhow::Result<ExitCode> {
     let commit = repo.head()?.peel_to_commit()?;
 
@@ -197,7 +285,7 @@ pub(super) fn deploy_clean(
     // what became of it
     let _interrupts = Interrupts::held()?;
 
-    match deploy::deploy(repo, workdir, host, asked, &mut |_| Ok(true))? {
+    match deploy::deploy(repo, workdir, host, asked, yes, &mut |_| Ok(true))? {
         Outcome::Deployed(deployment) => {
             deployment.record(repo, workdir, commit.id());
             Ok(ExitCode::SUCCESS)

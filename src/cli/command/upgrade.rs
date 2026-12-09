@@ -9,7 +9,7 @@ use {
         deploy::{self, Outcome},
         generation::Activation,
         git, lock,
-        terminal::{Interrupts, done, has_terminal, hold_stops, note, step, stopped},
+        terminal::{Interrupts, can_confirm, done, hold_stops, note, step, stopped},
     },
     git2::Repository,
 };
@@ -17,12 +17,16 @@ use {
 /// the one file an update has any business writing
 const FLAKE_LOCK: &str = "flake.lock";
 
-pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow::Result<ExitCode> {
+pub(in crate::cli) fn upgrade(
+    flake: &str,
+    asked: Option<Activation>,
+    yes: bool,
+) -> anyhow::Result<ExitCode> {
     // asked at the end but answered for here: an update runs to a rebuild,
     // the rebuild stops to be confirmed, and there is nothing to be gained
     // from locking new inputs in and committing them on the way to a
     // question nobody is there to answer
-    if !has_terminal() {
+    if !can_confirm(yes) {
         return Ok(ExitCode::FAILURE);
     }
 
@@ -89,7 +93,7 @@ pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow:
         // deployment on the same clean tree would deploy it
         if repo.head()?.target() != caught_from {
             note("flake inputs are already current; deploying anyway");
-            return super::deploy::deploy_clean(&repo, workdir, &host, asked);
+            return super::deploy::deploy_clean(&repo, workdir, &host, asked, yes);
         }
 
         done("flake inputs are already current");
@@ -143,7 +147,7 @@ pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow:
     // a deployment that never happened, for whatever reason, takes the
     // commit standing behind it along with it, for the same reason the
     // failed commit above takes the update with it
-    let headline = match deploy::deploy(&repo, workdir, &host, asked, &mut |_| Ok(true)) {
+    let headline = match deploy::deploy(&repo, workdir, &host, asked, yes, &mut |_| Ok(true)) {
         Ok(Outcome::Deployed(deployment)) => {
             deployment.record(&repo, workdir, commit.id());
             return Ok(ExitCode::SUCCESS);

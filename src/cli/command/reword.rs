@@ -4,7 +4,7 @@ use {
     crate::util::{
         git, message, note,
         render::{HEADLINE, NOTE, paint},
-        terminal::{Interrupts, done, has_terminal, hold_stops, quiet_step, refuse, stopped, warn},
+        terminal::{Interrupts, done, hold_stops, quiet_step, refuse, stopped, warn},
     },
     git2::Repository,
 };
@@ -17,11 +17,11 @@ use {
 /// holds of the commit with the new message. Only a commit not yet pushed is
 /// reworded, there being no telling who has pulled one that was, or which
 /// host has deployed it.
-pub(in crate::cli) fn reword(flake: &str) -> anyhow::Result<ExitCode> {
-    // the message is written in the editor, which wants a terminal
-    if !has_terminal() {
-        return Ok(ExitCode::FAILURE);
-    }
+///
+/// A message `given` is checked by the message hook in place of being written
+/// in the editor. Either way there is nothing to confirm, and so no terminal
+/// wanted: an editor that opens a window of its own needs none.
+pub(in crate::cli) fn reword(flake: &str, given: Option<&str>) -> anyhow::Result<ExitCode> {
     hold_stops()?;
 
     let repo = Repository::open(flake)?;
@@ -41,14 +41,22 @@ pub(in crate::cli) fn reword(flake: &str) -> anyhow::Result<ExitCode> {
     }
 
     let current = head.message().unwrap_or_default().to_owned();
-    let below = git::stat(workdir)?;
-    let message = match message::write(
-        workdir,
-        &current,
-        &below,
-        "leave the commit as it was",
-        false,
-    )? {
+    let written = match given {
+        // given as it was, it changes nothing, as it would left as it was
+        // offered in the editor
+        Some(given) if message::tidied(given) == message::tidied(&current) => {
+            Err(message::GaveUp::Same)
+        }
+        Some(given) => message::given(workdir, given)?,
+        None => message::write(
+            workdir,
+            &current,
+            &git::stat(workdir)?,
+            "leave the commit as it was",
+            false,
+        )?,
+    };
+    let message = match written {
         Ok(message) => message,
         Err(why) => {
             stopped(why.why(), "the commit is as it was");

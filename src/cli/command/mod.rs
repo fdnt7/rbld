@@ -7,7 +7,11 @@ pub(super) mod upgrade;
 use std::collections::BTreeMap;
 
 use {
-    super::{Flake, activation::Asked},
+    super::{
+        Flake,
+        activation::Asked,
+        given::{Message, Yes},
+    },
     crate::util::{
         git::{self, CaughtUp},
         render::{DISALLOWED, HEADLINE, NOTE, file_path, headed, paint, rooted},
@@ -33,6 +37,10 @@ pub(super) enum Command {
         #[command(flatten)]
         asked: Asked,
         #[command(flatten)]
+        yes: Yes,
+        #[command(flatten)]
+        message: Message,
+        #[command(flatten)]
         flake: Flake,
     },
     /// Update the flake's inputs, commit the lock file, and deploy it
@@ -40,10 +48,14 @@ pub(super) enum Command {
         #[command(flatten)]
         asked: Asked,
         #[command(flatten)]
+        yes: Yes,
+        #[command(flatten)]
         flake: Flake,
     },
     /// Reword the commit checked out, carrying its deployment note along
     Reword {
+        #[command(flatten)]
+        message: Message,
         #[command(flatten)]
         flake: Flake,
     },
