@@ -674,6 +674,126 @@ impl Drop for Scratch {
     }
 }
 
+/// where a dry run is kept, under the hash of the generation it built: one
+/// ref for each of [`DryRun`]'s commits, which also keeps the commit it made
+/// from being collected as garbage in the meantime
+const DRY_RUNS: &str = "refs/rbld/dry-run/";
+
+/// what a dry run built a generation from, kept for the deployment that
+/// confirms it to start from the same place
+pub struct DryRun {
+    /// the commit it would have deployed on top of: head, or where head
+    /// could be fast forwarded to
+    pub base: Oid,
+    /// the commit it built, made in its scratch checkout on top of `base`,
+    /// or `base` itself where it had nothing to commit
+    pub built: Oid,
+}
+
+/// keeps the dry run that built the generation of `hash`, in place of any
+/// kept before: only the latest is ever confirmed
+pub fn keep_dry_run(repo: &Repository, hash: &str, dry_run: &DryRun) -> anyhow::Result<()> {
+    let kept: Vec<String> = repo
+        .references()?
+        .names()
+        .filter_map(Result::ok)
+        .filter(|name| name.starts_with(DRY_RUNS))
+        .map(str::to_owned)
+        .collect();
+    for name in kept {
+        repo.find_reference(&name)?.delete()?;
+    }
+
+    for (name, oid) in [("base", dry_run.base), ("built", dry_run.built)] {
+        repo.reference(
+            &format!("{DRY_RUNS}{hash}/{name}"),
+            oid,
+            true,
+            "rbld: dry run",
+        )?;
+    }
+
+    Ok(())
+}
+
+/// the dry run kept for the generation of `hash`, if one is
+pub fn dry_run(repo: &Repository, hash: &str) -> Option<DryRun> {
+    let commit = |name| repo.refname_to_id(&format!("{DRY_RUNS}{hash}/{name}")).ok();
+
+    Some(DryRun {
+        base: commit("base")?,
+        built: commit("built")?,
+    })
+}
+
+/// lets go of the dry run kept for the generation of `hash`, it having been
+/// deployed; one already gone is nothing to report
+pub fn forget_dry_run(repo: &Repository, hash: &str) {
+    for name in ["base", "built"] {
+        if let Ok(mut reference) = repo.find_reference(&format!("{DRY_RUNS}{hash}/{name}")) {
+            let _ = reference.delete();
+        }
+    }
+}
+
+/// the tree the changes `workdir` has to the files it tracks would make on
+/// top of `base`, as a dry run carries them over, worked out in an index of
+/// its own and leaving the repository's alone
+pub fn tree_with_changes(repo: &Repository, workdir: &str, base: Oid) -> anyhow::Result<Oid> {
+    let dir = tempfile::Builder::new().prefix("rbld-").tempdir()?;
+    let index = dir.path().join("index");
+    let git = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(workdir)
+            .arg("--literal-pathspecs")
+            .args(args)
+            .env("GIT_INDEX_FILE", &index)
+            .output()?;
+        if !output.status.success() {
+            anyhow::bail!(
+                "git {}: {}",
+                args.first().unwrap_or(&""),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+
+    git(&["read-tree", &base.to_string()])?;
+    let paths = changed_paths(repo)?;
+    if !paths.is_empty() {
+        let mut add = vec!["add", "--all", "--"];
+        add.extend(paths.iter().map(String::as_str));
+        git(&add)?;
+    }
+
+    Ok(Oid::from_str(&git(&["write-tree"])?)?)
+}
+
+/// whether every path `built` changes from `base` is `path`, which is all
+/// an update has any business changing
+pub fn changes_only(repo: &Repository, base: Oid, built: Oid, path: &str) -> anyhow::Result<bool> {
+    Ok(changed_between(repo, base, built)?
+        .iter()
+        .all(|changed| changed == path))
+}
+
+/// fast forwards head to `to`, a commit already here, with no fetch, saying
+/// whether git did
+pub fn fast_forward(workdir: &str, to: Oid) -> anyhow::Result<bool> {
+    let _interrupts = Interrupts::held()?;
+
+    let status = Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["merge", "--ff-only", "--quiet"])
+        .arg(to.to_string())
+        .status()?;
+
+    Ok(status.success())
+}
+
 /// a commit a catch up brought in
 pub struct Incoming {
     /// abbreviated, as git would
@@ -743,4 +863,66 @@ pub fn incoming(
     }
 
     Ok(commits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// commits `files`, each a path and what it says, on top of head where
+    /// there is one, moving head to it
+    fn commit(repo: &Repository, files: &[(&str, &str)]) -> Oid {
+        let workdir = repo.workdir().expect("workdir");
+        let mut index = repo.index().expect("index");
+        for (path, text) in files {
+            std::fs::write(workdir.join(path), text).expect("file");
+            index.add_path(Path::new(path)).expect("add");
+        }
+        let tree = repo
+            .find_tree(index.write_tree().expect("tree"))
+            .expect("tree");
+        let signature = git2::Signature::now("rbld", "rbld@localhost").expect("signature");
+        let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "commit",
+            &tree,
+            &parent.iter().collect::<Vec<_>>(),
+        )
+        .expect("commit")
+    }
+
+    #[test]
+    fn only_the_latest_dry_run_is_kept_until_it_is_deployed() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = Repository::init(tmp.path()).expect("repo");
+        let base = commit(&repo, &[("flake.nix", "a")]);
+        let built = commit(&repo, &[("flake.nix", "b")]);
+
+        keep_dry_run(&repo, "first", &DryRun { base, built: base }).expect("keep");
+        keep_dry_run(&repo, "second", &DryRun { base, built }).expect("keep");
+
+        assert!(dry_run(&repo, "first").is_none());
+        let kept = dry_run(&repo, "second").expect("kept");
+        assert_eq!((kept.base, kept.built), (base, built));
+
+        forget_dry_run(&repo, "second");
+        assert!(dry_run(&repo, "second").is_none());
+    }
+
+    #[test]
+    fn an_update_changes_the_lock_file_alone() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = Repository::init(tmp.path()).expect("repo");
+        let base = commit(&repo, &[("flake.nix", "a"), ("flake.lock", "1")]);
+        let updated = commit(&repo, &[("flake.lock", "2")]);
+        let edited = commit(&repo, &[("flake.nix", "b")]);
+
+        assert!(changes_only(&repo, base, base, "flake.lock").expect("diff"));
+        assert!(changes_only(&repo, base, updated, "flake.lock").expect("diff"));
+        assert!(!changes_only(&repo, base, edited, "flake.lock").expect("diff"));
+    }
 }

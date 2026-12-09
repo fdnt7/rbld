@@ -53,7 +53,10 @@ pub(in crate::cli) fn upgrade(
     let host = hostname::get()?.to_string_lossy().into_owned();
     let caught_from = repo.head()?.target();
     let dry_run = *answer == Answer::DryRun;
-    let Some(base) = super::catch_up(&repo, workdir, &host, !dry_run)? else {
+    // what a confirmed dry run built is an update of where it started, and
+    // nothing else
+    let matches = |kept: &git::DryRun| git::changes_only(&repo, kept.base, kept.built, FLAKE_LOCK);
+    let Some((base, kept)) = super::start(&repo, workdir, &host, answer, &matches)? else {
         return Ok(ExitCode::FAILURE);
     };
 
@@ -64,26 +67,14 @@ pub(in crate::cli) fn upgrade(
         .as_ref()
         .map_or((&repo, workdir), |(scratch, repo)| (repo, scratch.path()));
 
-    step("updating flake inputs");
-
     let lock_path = Path::new(workdir).join(FLAKE_LOCK);
     let before = std::fs::read_to_string(&lock_path)?;
-
-    // nix writes to the terminal as it would on its own, progress bar and
-    // all: nothing is read back from it, the summary coming from the lock
-    // file instead. It shares our terminal, so a ctrl-c reaches it and us
-    // both; ours is held, to be here to put the lock file back after it
-    let interrupts = Interrupts::held()?;
-    let status = Command::new("nix")
-        .args(["flake", "update", "--flake", workdir])
-        .status()?;
-    drop(interrupts);
 
     // nix has already said what went wrong, in its own words, on the way
     // through: repeating it here would only bury it. What it may have
     // written before it stopped is another matter, and goes back the way
     // everything else this command writes goes back
-    if !status.success() {
+    if !update(repo, workdir, &lock_path, kept.as_ref())? {
         git::undo(repo, &repo.head()?.peel_to_commit()?, FLAKE_LOCK)?;
 
         stopped(
@@ -160,8 +151,13 @@ pub(in crate::cli) fn upgrade(
             deployment.record(repo, workdir, commit.id());
             return Ok(ExitCode::SUCCESS);
         }
-        // the scratch checkout goes on the way out, and its commit with it
-        Ok(Outcome::Previewed) => return Ok(ExitCode::SUCCESS),
+        // the scratch checkout goes on the way out; its commit is kept, for
+        // the upgrade that confirms it to take the lock file from
+        Ok(Outcome::Previewed(hash)) => {
+            let built = commit.id();
+            git::keep_dry_run(repo, &hash, &git::DryRun { base, built })?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Ok(Outcome::NotDeployed(headline)) => headline.to_owned(),
         Err(e) => format!("{e:#}"),
     };
@@ -179,4 +175,42 @@ pub(in crate::cli) fn upgrade(
     );
 
     Ok(ExitCode::FAILURE)
+}
+
+/// writes the updated lock file to `lock_path`, from nix, or from the dry run
+/// `kept` where the upgrade confirms one, saying whether it was written
+///
+/// A confirmed dry run already has the update it built, and updating again
+/// could only lock newer inputs than it looked at. Its lock file is written
+/// to the work tree and not staged, as nix would leave it; where it has none,
+/// having found nothing newer, the lock file is left as it is.
+fn update(
+    repo: &Repository,
+    workdir: &str,
+    lock_path: &Path,
+    kept: Option<&git::DryRun>,
+) -> anyhow::Result<bool> {
+    if let Some(kept) = kept {
+        step("taking the flake inputs from the dry run");
+
+        if kept.built != kept.base {
+            let tree = repo.find_commit(kept.built)?.tree()?;
+            let entry = tree.get_path(Path::new(FLAKE_LOCK))?;
+            std::fs::write(lock_path, repo.find_blob(entry.id())?.content())?;
+        }
+        return Ok(true);
+    }
+
+    step("updating flake inputs");
+
+    // nix writes to the terminal as it would on its own, progress bar and
+    // all: nothing is read back from it, the summary coming from the lock
+    // file instead. It shares our terminal, so a ctrl-c reaches it and us
+    // both; ours is held, to be here to put the lock file back after it
+    let _interrupts = Interrupts::held()?;
+    let status = Command::new("nix")
+        .args(["flake", "update", "--flake", workdir])
+        .status()?;
+
+    Ok(status.success())
 }

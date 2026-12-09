@@ -13,6 +13,7 @@ use std::{
 use {
     crate::util::{
         generation::{Activation, Decision, Generation},
+        git,
         note::{self, Note},
         render::{NOTE, paint},
         terminal::{ask, done, note, quiet_step, say, step, told_to_stop, warn},
@@ -32,8 +33,9 @@ pub enum Outcome {
     /// headline says; nothing was activated, and whatever was committed for it
     /// goes
     NotDeployed(&'static str),
-    /// a dry run, built and shown and said so, and never activated
-    Previewed,
+    /// a dry run, built and shown and said so, and never activated: the
+    /// hash of the generation it built, for the dry run to be kept under
+    Previewed(String),
 }
 
 /// how the question a deployment stops on is answered
@@ -163,12 +165,13 @@ pub fn deploy(
                 decision.activation,
                 "this generation",
             ));
-            return Ok(Outcome::Previewed);
+            return Ok(Outcome::Previewed(new.hash().to_owned()));
         }
 
         if !ready(&already)? {
             return Ok(Outcome::NotDeployed(NOT_READY));
         }
+        confirmed(repo, answer);
         return Ok(Outcome::Deployed(deployment(None, String::new())));
     }
 
@@ -184,7 +187,7 @@ pub fn deploy(
                 "would {verb}; confirm with --confirm {}",
                 new.hash()
             ));
-            return Ok(Outcome::Previewed);
+            return Ok(Outcome::Previewed(new.hash().to_owned()));
         }
     };
 
@@ -215,10 +218,19 @@ pub fn deploy(
         warn("nh failed, but the new generation is in place; recording it");
     }
 
+    confirmed(repo, answer);
     Ok(Outcome::Deployed(deployment(
         Some(decision.activation),
         strip_str(&diff).to_string(),
     )))
+}
+
+/// lets go of the dry run `answer` confirms, where it confirms one, now that
+/// it is deployed and has nothing left to be confirmed for
+fn confirmed(repo: &Repository, answer: &Answer) {
+    if let Answer::Confirmed(hash) = answer {
+        git::forget_dry_run(repo, hash);
+    }
 }
 
 /// shows what moves from `replaced` to `new`, as dix puts it, and why it is

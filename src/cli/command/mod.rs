@@ -13,6 +13,7 @@ use {
         given::{Answered, Message},
     },
     crate::util::{
+        deploy::Answer,
         git::{self, CaughtUp, Scratch},
         render::{DISALLOWED, HEADLINE, NOTE, file_path, headed, paint, rooted},
         scope::Scope,
@@ -103,6 +104,72 @@ fn refuse_split(headline: &str, workdir: &str, scopes: &BTreeMap<Scope, Vec<Stri
     }
 
     refuse(paint(HEADLINE, headline), tree);
+}
+
+/// the commit a deployment is made from, with the dry run it confirms where
+/// it confirms one, or nothing where it is not to go on, having said why
+///
+/// A deployment confirming a dry run starts where that dry run did, rather
+/// than wherever the remote has got to since, which would build something
+/// else and be refused for it, only after the fetch and the build: head is
+/// fast forwarded to the commit the dry run built from, with no fetch, once
+/// head is found where the dry run left it and `matches` finds what is here
+/// to be what it built from. Any other is caught up with the remote, as
+/// [`catch_up`] does, a dry run not being fast forwarded.
+fn start(
+    repo: &Repository,
+    workdir: &str,
+    host: &str,
+    answer: &Answer,
+    matches: &dyn Fn(&git::DryRun) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<(Oid, Option<git::DryRun>)>> {
+    let Answer::Confirmed(hash) = answer else {
+        let forward = *answer != Answer::DryRun;
+        return Ok(catch_up(repo, workdir, host, forward)?.map(|base| (base, None)));
+    };
+
+    let again = "run the dry run again, and confirm what it shows";
+    let Some(dry_run) = git::dry_run(repo, hash) else {
+        refuse_because(
+            &format!("no dry run here built {hash}"),
+            "run one with --dry-run first, and confirm what it shows",
+        );
+        return Ok(None);
+    };
+
+    let head = repo.head()?.peel_to_commit()?.id();
+    if head != dry_run.base && !repo.graph_descendant_of(dry_run.base, head)? {
+        refuse_because("head has moved since the dry run", again);
+        return Ok(None);
+    }
+    if !matches(&dry_run)? {
+        refuse_because("what is here is not what the dry run built from", again);
+        return Ok(None);
+    }
+
+    if head != dry_run.base {
+        quiet_step("fast forwarding to where the dry run started");
+
+        if !git::fast_forward(workdir, dry_run.base)? {
+            stopped(
+                "could not fast forward to where the dry run started",
+                "nothing is changed",
+            );
+            return Ok(None);
+        }
+
+        let incoming = git::incoming(repo, head, dry_run.base, host)?;
+        let count = incoming.len();
+        let commits = if count == 1 { "commit" } else { "commits" };
+        note(format!(
+            "fast forwarded {count} {commits}, as the dry run would; the build includes them"
+        ));
+        say(listing(repo, head, dry_run.base, &incoming)?
+            .to_string()
+            .trim_end());
+    }
+
+    Ok(Some((dry_run.base, Some(dry_run))))
 }
 
 /// brings head up to the branch it follows before anything is deployed from

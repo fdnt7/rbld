@@ -63,7 +63,13 @@ pub(in crate::cli) fn deploy(
     }
 
     let dry_run = *answer == Answer::DryRun;
-    let Some(base) = super::catch_up(&repo, workdir, &host, !dry_run)? else {
+    // what a confirmed dry run built is what these changes make on top of
+    // where it started, and nothing else
+    let matches = |kept: &git::DryRun| -> anyhow::Result<bool> {
+        Ok(git::tree_with_changes(&repo, workdir, kept.base)?
+            == repo.find_commit(kept.built)?.tree_id())
+    };
+    let Some((base, _)) = super::start(&repo, workdir, &host, answer, &matches)? else {
         return Ok(ExitCode::FAILURE);
     };
 
@@ -120,8 +126,13 @@ pub(in crate::cli) fn deploy(
     });
 
     let headline = match outcome {
-        // the scratch checkout goes on the way out, and its commit with it
-        Ok(Outcome::Previewed) => return Ok(ExitCode::SUCCESS),
+        // the scratch checkout goes on the way out; its commit is kept, for
+        // the deployment that confirms it to be checked against
+        Ok(Outcome::Previewed(hash)) => {
+            let built = repo.head()?.peel_to_commit()?.id();
+            git::keep_dry_run(repo, &hash, &git::DryRun { base, built })?;
+            return Ok(ExitCode::SUCCESS);
+        }
         // committed under the message given, there is nothing to amend; what
         // was kept is for the changes, which are deployed now all the same
         Ok(Outcome::Deployed(deployment)) if given.is_some() => {
@@ -329,7 +340,16 @@ pub(super) fn deploy_clean(
             deployment.record(repo, workdir, commit.id());
             Ok(ExitCode::SUCCESS)
         }
-        Outcome::Previewed => Ok(ExitCode::SUCCESS),
+        // nothing was committed, so what was built from is what was built
+        Outcome::Previewed(hash) => {
+            let head = commit.id();
+            let kept = git::DryRun {
+                base: head,
+                built: head,
+            };
+            git::keep_dry_run(repo, &hash, &kept)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Outcome::NotDeployed(headline) => {
             stopped(headline, "the system is as it was");
             Ok(ExitCode::FAILURE)
