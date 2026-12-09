@@ -45,7 +45,7 @@ pub(in crate::cli) fn status(flake: &str) -> anyhow::Result<ExitCode> {
                         ));
                     } else {
                         warn(&format!(
-                            "{host}'s notes here and on {remote} each have some the other lacks, so the ones here are kept as they are"
+                            "{host}'s notes here and on {remote} have diverged; keeping the ones here"
                         ));
                     }
                 }

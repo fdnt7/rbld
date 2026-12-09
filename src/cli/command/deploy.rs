@@ -103,10 +103,7 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
 
     if !git::commit(workdir, &placeholder(scope), &[])? {
         git::restore(&repo, &old_head, old_index)?;
-        stopped(
-            "could not commit the changes",
-            "they are back as they were found",
-        );
+        stopped("could not commit the changes", "the changes are restored");
         return Ok(ExitCode::FAILURE);
     }
 
@@ -139,7 +136,7 @@ pub(in crate::cli) fn deploy(flake: &str, asked: Option<Activation>) -> anyhow::
             } else {
                 let kept = message::keep(&repo, For::Deploy, &message)?;
                 warn(&format!(
-                    "the commit keeps its placeholder message, as git did not take the one written; it is kept for `git commit --amend --file {kept}`"
+                    "git refused the message, so the commit keeps its placeholder; amend with `git commit --amend --file {kept}`"
                 ));
             }
 
@@ -173,15 +170,13 @@ fn undo(
     message: Option<&str>,
 ) -> anyhow::Result<()> {
     git::restore(repo, old_head, old_index)?;
-    let undone = "the commit is undone and the changes are back as they were found";
+    let undone = "the commit is undone and the changes restored";
     match message {
         Some(message) => {
             message::keep(repo, For::Deploy, message)?;
             stopped(
                 headline,
-                &format!(
-                    "{undone}; the message written is kept, for the next deployment to open on"
-                ),
+                &format!("{undone}; the message is kept for next time"),
             );
         }
         None => stopped(headline, undone),

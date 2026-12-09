@@ -88,7 +88,7 @@ pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow:
         // what the catch up brought in is deployed all the same, as a
         // deployment on the same clean tree would deploy it
         if repo.head()?.target() != caught_from {
-            note("flake inputs are already current; deploying what was caught up with");
+            note("flake inputs are already current; deploying anyway");
             return super::deploy::deploy_clean(&repo, workdir, &host, asked);
         }
 
@@ -129,7 +129,7 @@ pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow:
 
         stopped(
             "could not commit the lock file",
-            "the flake inputs are back as they were found",
+            "the flake inputs are restored",
         );
 
         return Ok(ExitCode::FAILURE);
@@ -156,7 +156,7 @@ pub(in crate::cli) fn upgrade(flake: &str, asked: Option<Activation>) -> anyhow:
 
     stopped(
         &headline,
-        "the commit is undone and the flake inputs are back as they were found",
+        "the commit is undone and the flake inputs restored",
     );
 
     Ok(ExitCode::FAILURE)

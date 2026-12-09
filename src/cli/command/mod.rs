@@ -115,7 +115,7 @@ fn catch_up(repo: &Repository, workdir: &str, host: &str) -> anyhow::Result<bool
                 let count = incoming.len();
                 let commits = if count == 1 { "commit" } else { "commits" };
                 note(format!(
-                    "fast forwarded to {upstream}: {count} {commits} came in, and what is built below includes them"
+                    "fast forwarded {count} {commits} from {upstream}; the build includes them"
                 ));
                 // the tree ends its last line itself, and say ends another
                 say(listing(repo, from, to, &incoming)?.to_string().trim_end());

@@ -72,18 +72,21 @@ pub(in crate::cli) fn reword(flake: &str) -> anyhow::Result<ExitCode> {
 
     match note::carry(&repo, workdir, &notes_ref, head.id(), reworded) {
         Ok(false) => done(&format!("reworded; {host} has no note on it to carry")),
-        Ok(true) => match note::remote(&repo) {
-            None => done(&format!("reworded, with {host}'s note carried to it")),
-            Some(remote) => {
-                quiet_step(&format!("pushing the note to {remote}"));
-                match note::push(workdir, &remote, &notes_ref) {
-                    Ok(()) => done(&format!("reworded, with {host}'s note carried to it")),
-                    Err(e) => warn(&format!(
-                        "reworded, with {host}'s note carried to it, but not pushed; the next deployment pushes it: {e:#}"
-                    )),
+        Ok(true) => {
+            let carried = format!("reworded, with {host}'s note carried to it");
+            match note::remote(&repo) {
+                None => done(&carried),
+                Some(remote) => {
+                    quiet_step(&format!("pushing the note to {remote}"));
+                    match note::push(workdir, &remote, &notes_ref) {
+                        Ok(()) => done(&carried),
+                        Err(e) => warn(&format!(
+                            "{carried}, but not pushed; the next deployment pushes it: {e:#}"
+                        )),
+                    }
                 }
             }
-        },
+        }
         Err(e) => warn(&format!(
             "reworded, but {host}'s note stays on the commit it was: {e:#}"
         )),

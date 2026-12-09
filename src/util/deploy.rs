@@ -186,7 +186,7 @@ pub fn deploy(
             return Ok(Outcome::NotDeployed("the system was not activated"));
         }
 
-        warn("nh reported a failure, but the new generation is in place, so it is recorded");
+        warn("nh failed, but the new generation is in place; recording it");
     }
 
     Ok(Outcome::Deployed(deployment(
@@ -365,11 +365,9 @@ impl Deployment {
             quiet_step(&format!("pushing the notes {remote} lacks"));
 
             match note::push(workdir, &remote, &notes_ref) {
-                Ok(()) => done(&format!(
-                    "{stands}, and the notes {remote} lacked are pushed"
-                )),
+                Ok(()) => done(&stands),
                 Err(e) => warn(&format!(
-                    "{stands}, but {remote} lacks notes that were not pushed; the next deployment pushes them: {e:#}"
+                    "{stands}, but the notes were not pushed; the next deployment pushes them: {e:#}"
                 )),
             }
             return;
