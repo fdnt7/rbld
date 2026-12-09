@@ -274,25 +274,19 @@ fn same_tree(repo: &Repository, a: Oid, b: Oid) -> bool {
 
 /// what is said where the generation is already where `activation` would
 /// leave it: what a boot replaces is the generation set to boot next, which a
-/// deployment before this one may have left there unbooted
+/// deployment before this one may have left there unbooted. That there is
+/// nothing to activate is left to the closing line, which says so anyway
 fn already(activation: Activation, source: &Source) -> String {
-    let (is, stands) = match activation {
-        Activation::Switch => ("is running", "already running"),
-        Activation::Boot => ("is set to boot", "already set to boot"),
+    let what = match activation {
+        Activation::Switch => "already runs",
+        Activation::Boot => "is already set to boot",
     };
 
-    let what = match source {
-        Source::Same => format!("the system was deployed from this very tree, and {is} it"),
-        Source::Changed(from) => format!(
-            "what changed since {from} does not reach this system: it builds the generation {stands}"
-        ),
-        Source::Unknown => match activation {
-            Activation::Switch => "the system is already this generation".to_owned(),
-            Activation::Boot => "the system is already set to boot this generation".to_owned(),
-        },
-    };
-
-    format!("{what}; there is nothing to activate")
+    match source {
+        Source::Same => format!("the system {what} this tree"),
+        Source::Changed(from) => format!("what changed since {from} does not reach this system"),
+        Source::Unknown => format!("the system {what} this generation"),
+    }
 }
 
 fn activate(activation: Activation, generation: &Generation) -> std::io::Result<ExitStatus> {
@@ -560,15 +554,15 @@ mod tests {
     fn nothing_to_activate_says_which_way() {
         assert_eq!(
             already(Activation::Switch, &Source::Same),
-            "the system was deployed from this very tree, and is running it; there is nothing to activate"
+            "the system already runs this tree"
         );
         assert_eq!(
             already(Activation::Boot, &Source::Changed("1f9d10e".to_owned())),
-            "what changed since 1f9d10e does not reach this system: it builds the generation already set to boot; there is nothing to activate"
+            "what changed since 1f9d10e does not reach this system"
         );
         assert_eq!(
             already(Activation::Switch, &Source::Unknown),
-            "the system is already this generation; there is nothing to activate"
+            "the system already runs this generation"
         );
     }
 
