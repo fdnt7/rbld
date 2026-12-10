@@ -81,6 +81,28 @@ pub fn can_confirm(answered: bool) -> bool {
     false
 }
 
+/// whether rbld runs as somebody other than root, saying what to do instead
+/// where it does not
+///
+/// nh will not run as root, elevating only the activation itself, and rbld
+/// goes the same way for reasons of its own besides: what it commits, fetches
+/// and records would be written into the repository as root, and run0 and
+/// sudo start it in an environment of their own, so the flake `NH_FLAKE` named
+/// is gone before it can say why. Refused before anything is looked at, the
+/// one prompt anybody sees is the one for the activation.
+pub fn not_root() -> bool {
+    if !rustix::process::geteuid().is_root() {
+        return true;
+    }
+
+    stopped(
+        "rbld elevates the activation itself, and will not run as root",
+        "run it as yourself, with NH_ELEVATION_STRATEGY set to say how, e.g. to run0",
+    );
+
+    false
+}
+
 /// what nh is told to elevate by: the name it reads, and the one it went by
 /// before, which it still falls back to
 const ELEVATION: [&str; 2] = ["NH_ELEVATION_STRATEGY", "NH_ELEVATION_PROGRAM"];

@@ -30,6 +30,11 @@ pub struct Cli {
 
 impl Cli {
     pub(super) fn run(self) -> anyhow::Result<std::process::ExitCode> {
+        // before the flake is resolved, which as root it likely cannot be
+        if !crate::util::terminal::not_root() {
+            return Ok(std::process::ExitCode::FAILURE);
+        }
+
         match self.command {
             None => command::deploy::deploy(
                 &resolve(self.flake),
